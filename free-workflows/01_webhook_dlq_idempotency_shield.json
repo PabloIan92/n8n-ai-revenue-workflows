@@ -1,0 +1,357 @@
+{
+  "id": "5ac16092-b77c-5ce3-8181-6db646cff030",
+  "name": "01 - Webhook DLQ & SHA-256 Idempotency Shield",
+  "active": false,
+  "nodes": [
+    {
+      "id": "3abc36cc-d196-5e6d-a327-70189a74b715",
+      "name": "Setup Instructions",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        40,
+        40
+      ],
+      "parameters": {
+        "content": "## 01 - Webhook DLQ & SHA-256 Idempotency Shield\n\nPrevents duplicate webhook side-effects and captures failed deliveries into a Dead Letter Queue.\n\n### Required Environment Variables\n- `DOWNSTREAM_WEBHOOK_URL`: Target API endpoint to forward verified events\n- `DOWNSTREAM_API_KEY`: Optional bearer token for downstream API\n- `DLQ_STORAGE_URL`: Webhook/DB endpoint to persist failed payloads\n- `TELEGRAM_BOT_TOKEN` & `TELEGRAM_CHAT_ID`: Alert channel when an event enters DLQ\n\n### Quick Test\n`curl -X POST https://<your-n8n>/webhook/v1/ingest-events -H 'Content-Type: application/json' -d '{\"event_id\":\"evt_1001\",\"amount\":49}'`",
+        "width": 480,
+        "height": 340,
+        "color": 5
+      }
+    },
+    {
+      "id": "e8c41bef-58a7-52a2-9079-9253692d1b63",
+      "name": "Webhook Intake",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        120,
+        460
+      ],
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "v1/ingest-events",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "webhookId": "0892e07a-2129-5730-8745-515350123b5c"
+    },
+    {
+      "id": "85152c1d-c0b2-570b-b8c7-75774e9d71be",
+      "name": "Compute SHA-256 Idempotency Key",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        360,
+        460
+      ],
+      "parameters": {
+        "jsCode": "const crypto = require('crypto');\nconst staticData = $getWorkflowStaticData('global');\nstaticData.seenKeys = staticData.seenKeys || {};\nconst now = Date.now();\nconst TTL_MS = 24 * 60 * 60 * 1000;\n// Prune expired keys\nfor (const [k, ts] of Object.entries(staticData.seenKeys)) {\n  if (now - ts > TTL_MS) delete staticData.seenKeys[k];\n}\nconst item = $input.first().json;\nconst headers = item.headers || {};\nconst payload = item.body !== undefined ? item.body : item;\nconst explicitKey = headers['x-idempotency-key'] || payload.event_id || payload.id;\nconst canonical = explicitKey ? String(explicitKey) : JSON.stringify(payload, Object.keys(payload || {}).sort());\nconst idempotencyKey = crypto.createHash('sha256').update(canonical).digest('hex');\nconst isDuplicate = Boolean(staticData.seenKeys[idempotencyKey]);\nif (!isDuplicate) {\n  staticData.seenKeys[idempotencyKey] = now;\n}\nreturn [{ json: { idempotencyKey, isDuplicate, receivedAt: new Date(now).toISOString(), payload } }];"
+      }
+    },
+    {
+      "id": "70d20e05-ec45-5609-8393-833cf8b2d971",
+      "name": "Is Duplicate Event?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        600,
+        460
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "26586322-6932-58f3-8544-6b425da020f4",
+              "leftValue": "={{ $json.isDuplicate }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        }
+      }
+    },
+    {
+      "id": "0400ebd6-f83b-526e-9a84-4e7bc1f94589",
+      "name": "Respond 200 Duplicate Ignored",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        860,
+        320
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ status: 'duplicate_ignored', idempotencyKey: $json.idempotencyKey }) }}",
+        "options": {
+          "responseCode": 200
+        }
+      }
+    },
+    {
+      "id": "aa852c8c-5110-5ce7-9575-1cabf2a73eac",
+      "name": "Forward to Downstream API (Retry x3)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        860,
+        560
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.DOWNSTREAM_WEBHOOK_URL }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-Idempotency-Key",
+              "value": "={{ $json.idempotencyKey }}"
+            },
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $env.DOWNSTREAM_API_KEY }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.payload) }}",
+        "options": {
+          "timeout": 15000
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 3000,
+      "onError": "continueErrorOutput"
+    },
+    {
+      "id": "935935a9-9175-5c53-8173-7e8772ce2748",
+      "name": "Respond 202 Accepted",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        1140,
+        460
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ status: 'delivered', idempotencyKey: $('Compute SHA-256 Idempotency Key').first().json.idempotencyKey }) }}",
+        "options": {
+          "responseCode": 202
+        }
+      }
+    },
+    {
+      "id": "6dd66174-002d-53fe-9ab5-7ad61a7a2eee",
+      "name": "Build DLQ Envelope",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1140,
+        680
+      ],
+      "parameters": {
+        "jsCode": "const orig = $('Compute SHA-256 Idempotency Key').first().json;\nconst err = $input.first().json;\nreturn [{ json: {\n  dlq_status: 'pending_replay',\n  failed_at: new Date().toISOString(),\n  idempotency_key: orig.idempotencyKey,\n  error_message: err.message || err.error || 'Downstream delivery exhausted 3 retries',\n  original_payload: orig.payload\n} }];"
+      }
+    },
+    {
+      "id": "d4a116e7-af60-5b0d-b40b-f8f972593152",
+      "name": "Persist to DLQ Storage",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1380,
+        680
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.DLQ_STORAGE_URL }}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json) }}",
+        "options": {
+          "timeout": 15000
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "onError": "continueRegularOutput"
+    },
+    {
+      "id": "20980ad6-2e29-506b-8f56-28ea3508384d",
+      "name": "Alert DLQ on Telegram",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1620,
+        680
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "=https://api.telegram.org/bot{{ $env.TELEGRAM_BOT_TOKEN }}/sendMessage",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ chat_id: $env.TELEGRAM_CHAT_ID, parse_mode: 'Markdown', disable_web_page_preview: true, text: '*DLQ Alert*\\nKey: `' + $('Build DLQ Envelope').first().json.idempotency_key.slice(0,16) + '`\\nError: ' + $('Build DLQ Envelope').first().json.error_message }) }",
+        "options": {
+          "timeout": 15000
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2500,
+      "onError": "continueRegularOutput"
+    },
+    {
+      "id": "7523df70-3ec8-5969-b7f1-c92b52ee64c7",
+      "name": "Respond 202 Queued in DLQ",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        1860,
+        680
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ status: 'queued_in_dlq', idempotencyKey: $('Build DLQ Envelope').first().json.idempotency_key }) }}",
+        "options": {
+          "responseCode": 202
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Webhook Intake": {
+      "main": [
+        [
+          {
+            "node": "Compute SHA-256 Idempotency Key",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Compute SHA-256 Idempotency Key": {
+      "main": [
+        [
+          {
+            "node": "Is Duplicate Event?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Is Duplicate Event?": {
+      "main": [
+        [
+          {
+            "node": "Respond 200 Duplicate Ignored",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Forward to Downstream API (Retry x3)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Forward to Downstream API (Retry x3)": {
+      "main": [
+        [
+          {
+            "node": "Respond 202 Accepted",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Build DLQ Envelope",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build DLQ Envelope": {
+      "main": [
+        [
+          {
+            "node": "Persist to DLQ Storage",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Persist to DLQ Storage": {
+      "main": [
+        [
+          {
+            "node": "Alert DLQ on Telegram",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Alert DLQ on Telegram": {
+      "main": [
+        [
+          {
+            "node": "Respond 202 Queued in DLQ",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "pinData": {},
+  "settings": {
+    "executionOrder": "v1",
+    "saveDataErrorExecution": "all",
+    "saveDataSuccessExecution": "all",
+    "saveManualExecutions": true,
+    "callerPolicy": "workflowsFromSameOwner"
+  },
+  "versionId": "8f05fda6-eeac-5ef6-94c1-7298f5ad10a0",
+  "meta": {
+    "templateCredsSetupCompleted": false,
+    "instanceId": "n8n-ai-revenue-12-pack-v1"
+  },
+  "tags": [
+    {
+      "id": "7fbb250f-5c33-508b-8946-93bf4172d735",
+      "name": "webhooks"
+    },
+    {
+      "id": "3cfa09ab-c678-54c8-a1c4-9ef299ff53be",
+      "name": "reliability"
+    },
+    {
+      "id": "db5bec0f-330c-53e9-9b28-f0db3d3354ef",
+      "name": "dlq"
+    },
+    {
+      "id": "849b4e05-2ad0-5ca3-bb4f-38a975d34a5d",
+      "name": "free-starter"
+    }
+  ]
+}

@@ -1,0 +1,405 @@
+{
+  "id": "417b7e8b-db6f-5fb6-9328-16f5795d18e7",
+  "name": "06 - RSS to AI RAG Newsletter & Content Engine",
+  "active": false,
+  "nodes": [
+    {
+      "id": "82aaad88-f4ee-5d9c-9c04-024b216ca566",
+      "name": "Setup Instructions",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        40,
+        40
+      ],
+      "parameters": {
+        "content": "## 06 - RSS to AI RAG Newsletter & Content Engine\n\nAggregates multi-feed RSS/Atom news via Apify `pabloian92~rss-news-llm-aggregator`, deduplicates across runs, summarizes via OpenAI/Ollama/any OpenAI-compatible API (with zero-LLM markdown fallback), and pushes Dev.to + LinkedIn drafts.\n\n### Required Environment Variables\n- `APIFY_TOKEN`: Apify API token\n- `RSS_FEED_URLS`: Comma-separated feed URLs\n- `LLM_API_BASE_URL`: e.g. `https://api.openai.com/v1` or `http://127.0.0.1:11434/v1` (Ollama)\n- `LLM_API_KEY` & `LLM_MODEL` (e.g. `gpt-4o-mini` or `qwen2.5:14b`)\n- `CONTENT_DRAFT_WEBHOOK_URL`, `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`",
+        "width": 500,
+        "height": 340,
+        "color": 5
+      }
+    },
+    {
+      "id": "33c65028-9bda-5a97-a534-860a4a8d9134",
+      "name": "Daily 08:00 Editorial Trigger",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        120,
+        460
+      ],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "0 8 * * *"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "341704f8-bb0c-5725-b959-4f75c2f841ae",
+      "name": "Build RSS Aggregator Input",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        360,
+        460
+      ],
+      "parameters": {
+        "jsCode": "const feeds = ($env.RSS_FEED_URLS || 'https://hnrss.org/frontpage,https://dev.to/feed/tag/ai').split(',').map(u => u.trim()).filter(Boolean);\nconst kws = ($env.RSS_KEYWORDS || 'ai,automation,n8n,api,agents').split(',').map(k => k.trim()).filter(Boolean);\nreturn [{ json: { feedUrls: feeds, maxItemsPerFeed: 10, keywords: kws, excludeKeywords: [], sinceHours: 24, deduplicate: true, outputMarkdown: true, respectRobotsTxt: true, maxConcurrency: 4 } }];"
+      }
+    },
+    {
+      "id": "3370d3e0-05b1-56b8-b2ee-0b9984e9228b",
+      "name": "Run Apify RSS Aggregator",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        600,
+        460
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "=https://api.apify.com/v2/acts/pabloian92~rss-news-llm-aggregator/run-sync-get-dataset-items?token={{ $env.APIFY_TOKEN }}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json) }}",
+        "options": {
+          "timeout": 90000
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 4000,
+      "onError": "continueErrorOutput"
+    },
+    {
+      "id": "aa1a48e5-a51a-5fa7-bd4b-840d239396bb",
+      "name": "Alert RSS Aggregator Error",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        860,
+        680
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "=https://api.telegram.org/bot{{ $env.TELEGRAM_BOT_TOKEN }}/sendMessage",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ chat_id: $env.TELEGRAM_CHAT_ID, parse_mode: 'Markdown', disable_web_page_preview: true, text: '*RSS RAG Engine Failed*\\n' + ($json.message || 'Apify RSS actor failed after 3 retries') }) }",
+        "options": {
+          "timeout": 15000
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2500,
+      "onError": "continueRegularOutput"
+    },
+    {
+      "id": "d26207a5-5f27-599a-921c-1c4970d605f1",
+      "name": "Dedupe & Build RAG Context",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        860,
+        420
+      ],
+      "parameters": {
+        "jsCode": "const staticData = $getWorkflowStaticData('global');\nstaticData.publishedLinks = staticData.publishedLinks || [];\nconst seen = new Set(staticData.publishedLinks);\nconst fresh = [];\nfor (const it of $input.all().map(x => x.json)) {\n  const link = it.link || it.url;\n  if (!link || seen.has(link)) continue;\n  seen.add(link);\n  fresh.push({ title: it.title || 'Untitled', link, summary: (it.markdown || it.summary || '').slice(0, 420) });\n  if (fresh.length >= 8) break;\n}\nstaticData.publishedLinks = Array.from(seen).slice(-400);\nconst contextBlock = fresh.map((a, i) => `[${i+1}] ${a.title}\\nURL: ${a.link}\\nNotes: ${a.summary}`).join('\\n\\n');\nreturn [{ json: { freshCount: fresh.length, articles: fresh, contextBlock } }];"
+      }
+    },
+    {
+      "id": "211e92bd-b63e-5ed2-800e-2d95a4cee4b7",
+      "name": "Has Fresh Articles?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1100,
+        420
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "7f3b659f-3446-5d9b-bb77-3661588c1fd7",
+              "leftValue": "={{ $json.freshCount }}",
+              "rightValue": 0,
+              "operator": {
+                "type": "number",
+                "operation": "gt"
+              }
+            }
+          ],
+          "combinator": "and"
+        }
+      }
+    },
+    {
+      "id": "03f5d29d-c421-52ae-96dd-cc0ffc669900",
+      "name": "Synthesize Drafts (OpenAI / Ollama)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1340,
+        420
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ ($env.LLM_API_BASE_URL || 'https://api.openai.com/v1') + '/chat/completions' }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $env.LLM_API_KEY }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ model: $env.LLM_MODEL || 'gpt-4o-mini', temperature: 0.3, messages: [{ role: 'system', content: 'Return strict JSON with keys devto_markdown and linkedin_post. Write concise technical analysis grounded strictly in the provided sources.' }, { role: 'user', content: 'Summarize these sources into a technical briefing:\\n\\n' + $json.contextBlock }] }) }}",
+        "options": {
+          "timeout": 60000
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 4000,
+      "onError": "continueErrorOutput"
+    },
+    {
+      "id": "4947d044-05f2-5536-894a-08b2cd18d05c",
+      "name": "Parse LLM Drafts",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1600,
+        340
+      ],
+      "parameters": {
+        "jsCode": "const raw = $input.first().json.choices?.[0]?.message?.content || '';\nlet parsed;\ntry { parsed = JSON.parse(raw.replace(/^```json|```$/gm, '').trim()); }\ncatch { parsed = { devto_markdown: raw, linkedin_post: raw.slice(0, 1800) }; }\nreturn [{ json: { mode: 'llm', devto_markdown: parsed.devto_markdown || '', linkedin_post: parsed.linkedin_post || '', generatedAt: new Date().toISOString() } }];"
+      }
+    },
+    {
+      "id": "e8d52bfd-4810-50d3-9fca-f02507fabe6b",
+      "name": "No-LLM Markdown Fallback",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1600,
+        560
+      ],
+      "parameters": {
+        "jsCode": "const articles = $('Dedupe & Build RAG Context').first().json.articles || [];\nconst bullets = articles.map(a => `- [${a.title}](${a.link})`).join('\\n');\nreturn [{ json: { mode: 'fallback_no_llm', devto_markdown: '# Daily Tech Briefing\\n\\n' + bullets, linkedin_post: 'Daily engineering links:\\n\\n' + articles.map(a => '- ' + a.title).join('\\n'), generatedAt: new Date().toISOString() } }];"
+      }
+    },
+    {
+      "id": "fa72ee5a-af6a-5cc0-95bc-c594df24309c",
+      "name": "Push Drafts to Publishing Webhook",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1860,
+        420
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.CONTENT_DRAFT_WEBHOOK_URL }}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json) }}",
+        "options": {
+          "timeout": 15000
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2500,
+      "onError": "continueRegularOutput"
+    },
+    {
+      "id": "76bed868-ab59-58ae-ba10-50ab4ff361ba",
+      "name": "Notify Editor Draft Ready",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        2100,
+        420
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "=https://api.telegram.org/bot{{ $env.TELEGRAM_BOT_TOKEN }}/sendMessage",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ chat_id: $env.TELEGRAM_CHAT_ID, parse_mode: 'Markdown', disable_web_page_preview: true, text: '*Newsletter Draft Ready* (' + ($json.mode || 'ok') + ')\\nArticles processed: ' + $('Dedupe & Build RAG Context').first().json.freshCount }) }",
+        "options": {
+          "timeout": 15000
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2500,
+      "onError": "continueRegularOutput"
+    }
+  ],
+  "connections": {
+    "Daily 08:00 Editorial Trigger": {
+      "main": [
+        [
+          {
+            "node": "Build RSS Aggregator Input",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build RSS Aggregator Input": {
+      "main": [
+        [
+          {
+            "node": "Run Apify RSS Aggregator",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Run Apify RSS Aggregator": {
+      "main": [
+        [
+          {
+            "node": "Dedupe & Build RAG Context",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Alert RSS Aggregator Error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Dedupe & Build RAG Context": {
+      "main": [
+        [
+          {
+            "node": "Has Fresh Articles?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Has Fresh Articles?": {
+      "main": [
+        [
+          {
+            "node": "Synthesize Drafts (OpenAI / Ollama)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Synthesize Drafts (OpenAI / Ollama)": {
+      "main": [
+        [
+          {
+            "node": "Parse LLM Drafts",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "No-LLM Markdown Fallback",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse LLM Drafts": {
+      "main": [
+        [
+          {
+            "node": "Push Drafts to Publishing Webhook",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "No-LLM Markdown Fallback": {
+      "main": [
+        [
+          {
+            "node": "Push Drafts to Publishing Webhook",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Push Drafts to Publishing Webhook": {
+      "main": [
+        [
+          {
+            "node": "Notify Editor Draft Ready",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "pinData": {},
+  "settings": {
+    "executionOrder": "v1",
+    "saveDataErrorExecution": "all",
+    "saveDataSuccessExecution": "all",
+    "saveManualExecutions": true,
+    "callerPolicy": "workflowsFromSameOwner"
+  },
+  "versionId": "0bda756b-2df8-59d1-bde2-184a7d2557d7",
+  "meta": {
+    "templateCredsSetupCompleted": false,
+    "instanceId": "n8n-ai-revenue-12-pack-v1"
+  },
+  "tags": [
+    {
+      "id": "315e848f-01dc-5354-bf58-8165ae6cca65",
+      "name": "ai"
+    },
+    {
+      "id": "612e0b5b-365e-5572-b55b-2d47475ff8aa",
+      "name": "rag"
+    },
+    {
+      "id": "cb558376-dc7b-521c-a41e-87b655cb7c7a",
+      "name": "rss"
+    },
+    {
+      "id": "ff2e5c72-e962-5828-baae-9fc895b9c9d7",
+      "name": "newsletter"
+    },
+    {
+      "id": "849b4e05-2ad0-5ca3-bb4f-38a975d34a5d",
+      "name": "free-starter"
+    }
+  ]
+}
